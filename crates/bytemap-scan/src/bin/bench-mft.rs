@@ -165,6 +165,11 @@ fn mft_stream_volume(root: &Path) -> Result<(u64, u64, u128), String> {
                 return Ok((entries, logical, stream_start.elapsed().as_millis()));
             }
             WireFrame::Error { message } => return Err(format!("helper scan failed: {message}")),
+            // Phase 8: a whole-volume MFT scan emits the USN checkpoint
+            // before the records so the app can Refresh later. The bench
+            // measures speed only, so the checkpoint carries nothing for
+            // it; ignoring it keeps the stream loop in sync.
+            WireFrame::UsnCheckpoint { .. } => {}
             other => return Err(format!("unexpected frame from helper: {other:?}")),
         }
     }

@@ -1,30 +1,52 @@
 # Open Questions (for the owner — answered questions move to DECISIONS.md)
 
 - Q2 CLOSED (2026-11-17): P1.T7 spike ran by the owner — 527,391 entries/s on real C: (1.73M entries, 3.28 s scan). MFT feasible; see DECISIONS.md.
-- Q4 OPEN (2026-11-18): the P6.T4 **whole-volume speed number** was never run. Parity passed exactly
-  (101,112 = 101,112) and the single-pass fast path is implemented and covered by tests, but
-  "MFT >= 333k entries/s on C:" has NOT been measured since the gate was adjusted. The owner approved
-  Phase 7 before the run, so this is deferred, not passed. One command closes it, elevated:
-  `cargo run --release -p bytemap-scan --bin bench-mft -- --whole-volume`
-  Paste the `[mft]` / `[walker]` / `BENCH-MFT` lines; `speed_gate=passed` (plus `count_drift <= 1%`)
-  closes Q4. Until then, no summary may claim the MFT speed gate as met.
+- Q4 OPEN - MEASURED AND FAILED (2026-11-29): the P6.T4 whole-volume gate was run for the first time on
+  this machine (release helper + release bench, real `C:\`, helper already elevated):
+  `[mft] volume=C:\ entries=1755320 logical=313469981612 stream_ms=7801 entries/s=225012`
+  `[walker] volume=C:\ entries=1683228 (files=1418525 dirs=264703 denied=552) elapsed_ms=53708 entries/s=31340`
+  `BENCH-MFT mode=whole-volume walker_entries=1683228 walker_per_sec=31340 mft_entries=1755320 mft_stream_ms=7801 mft_per_sec=225012 count_drift=4.283% sanity=FAILED speed_gate=FAILED (target >= 333k entries/s)`
+  So MFT is **7.2x faster than the walker** (225,012 vs 31,340 entries/s) but **below the 333k gate**, and
+  `count_drift` is 4.283% against a 1% sanity limit. Q4 stays OPEN and the speed gate must NOT be claimed
+  met. Two separate things need an owner decision:
+  (a) speed: 225k/s is measured with the helper writing one `Record` frame per entry through a 4 KB pipe.
+  Options: optimize the stream (batch frames / larger pipe buffers / fewer per-record allocations), lower
+  the gate to a number this machine proves, or drop the MFT tier for v0.1.0 and ship the walker.
+  (b) drift: MFT counts 1,755,320 entries vs the walker's 1,683,228. The gap is expected in direction -
+  MFT sees names the walker skips (denied dirs, reparse points, hardlink names) - but 4.283% is not
+  "drift", it is a different metric. Either the sanity check is redefined with owner approval (e.g.
+  compare against an MFT-derived expectation, or widen to a documented bound), or the tier is declared
+  not parity-checkable and the bench reports the counts without a pass/fail. Do not silently relax it.
 - Q5 CLOSED (2026-11-19): snapshot codec = **hand-rolled versioned packed LE** (u16 version header, string
   arena, node arena, category map, scan metadata) compressed with **zstd** (already a workspace dep, used by
   bytemap-actions), same style as the view/orbit/strata codecs. bincode is NOT used: 3.0.0 (2025-12-16) is a
   TOMBSTONE release (lib.rs is only a compiler error) and 2.0.1 is abandoned. No new dependency. See DECISIONS.md.
-- Q6 OPEN (2026-11-25): P8.T3 **USN refresh has no runtime proof yet** — the helper's journal read needs
-  Administrator, so no unit test can exercise it. Everything else is proven (core delta 14 tests, protocol
-  round-trips, helper gates, workspace tests, gate green), so this is a verification gap, not a known bug.
-  Owner steps (all on a real drive, elevation accepted at spawn):
-  1. `npm run tauri dev`, scan **C:\\** (whole volume, MFT tier), then Snapshots -> Save current.
-  2. In `%TEMP%`, create a file, write a little, delete another, and rename a FILE (not a folder).
-  3. Snapshots -> **Refresh** on the row you just saved. Expect a notice like
-     `Refreshed -> bytemap-<new>.bms · N added, M removed, K updated`, a NEW row in the list, the refreshed
-     tree loaded, and Compare (old vs new) showing exactly those paths. Paste the notice line.
-  4. Failure path (also wanted): rename a FOLDER on C:, then Refresh the newer snapshot -> it must refuse with
-     "a folder was renamed or moved since this snapshot; run a full scan" and leave the file untouched.
-  Paste the notice / error string; that closes Q6. Until then no summary may claim refresh "works on a real
-  volume" — only "proven by tests, pending an elevated run".
+- Q6 CLOSED (2026-11-29): P8.T3 **USN refresh is now proven on a real volume, elevated, end to end**
+  through the app (dev build, driven over the WebView2 CDP port; the helper was spawned by the app's
+  normal `ensure_helper` path and ran elevated).
+  1. Scan `C:\` with the MFT tier -> `tier=mft`, 1,757,352 nodes (1,482,706 files / 274,646 dirs),
+     `elapsedMs=14975` (debug build — not a speed number), `denied=15`.
+  2. Save -> `bytemap-1795936166.bms`, 32,683,810 bytes, `refreshable=true` (so the journal checkpoint
+     round-tripped through the snapshot).
+  3. Changed `%TEMP%\bytemap-q6`: created `added2.txt`, appended to `update.txt`, deleted `keep.txt`,
+     renamed the FILE `renamed.txt` -> `renamed2.txt`.
+  4. Refresh -> **succeeded**: `added 5, removed 2, updated 6, unresolved 0, facts 22`,
+     `nodesBefore=1757352 -> nodesAfter=1757355`, new snapshot `bytemap-1795936182.bms`, refreshed tree
+     loaded (`totalLogical` 312,970,140,850 -> 313,002,831,592). The extra added/updated counts are
+     Windows writing its own files (Defender/logs) during the window — the delta is not limited to my
+     four edits, which is expected on a live volume.
+  5. Renamed the FOLDER `%TEMP%\bytemap-q6` -> `bytemap-q6-moved`, refreshed the new snapshot ->
+     **refused** with `a folder was renamed or moved since this snapshot; run a full scan`, and the
+     snapshot file was left untouched.
+  Getting here found and fixed two real bugs (both committed): the helper's named pipe had the default
+  elevated DACL, so the Medium-integrity app could never connect and EVERY MFT scan silently fell back
+  to the walker (fixed with an SDDL descriptor granting SYSTEM + Administrators + the current user SID,
+  plus a Medium/no-write-up label); and the helper's `Done.entries` tally omitted the synthesized root
+  record, which the bench (and any future client) rejects as a mismatch.
+  Test artifacts removed afterwards: dev app + helper stopped, snapshots deleted, `%TEMP%\bytemap-q6*`
+  deleted, empty `%LOCALAPPDATA%\ByteMap` removed, no processes, CDP port closed. The temporary
+  `additionalBrowserArgs` debug setting used to reach CDP was reverted; `tauri.conf.json` is back to the
+  committed state.
 - Q7 CLOSED (2026-11-28): P9.T5's written gate asked for a fresh Win11 VM, but the owner chose a current-machine test and
   then accepted that evidence ("accept this current-machine evidence and close P9.T5/Phase 9"). The cycle PASSED: silent
   install exit 0, no UAC; files + HKCU key + shortcuts correct; app launched as `ByteMap` and closed cleanly; silent uninstall

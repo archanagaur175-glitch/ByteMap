@@ -223,7 +223,10 @@ fn run_volume_scan<S: Read + Write>(
     )
     .map_err(|e| e.to_string())?;
 
-    let mut records = 0u64;
+    // The synthesized root record was already sent above, so the tally
+    // starts at 1: `Done.entries` must equal the number of Record frames
+    // on the wire (the bench and any future client check exactly that).
+    let mut records = 1u64;
     let mut logical_bytes = 0u64;
     while let Some(chunk) = scan.next_chunk().map_err(|e| e.to_string())? {
         for file in chunk.files() {
@@ -309,7 +312,9 @@ fn run_subtree_scan<S: Read + Write>(
     proto::write_frame(
         stream,
         &Frame::Done {
-            entries: tally.0,
+            // `stream_records` counts the subtree's records; the root
+            // record was sent separately above, so add it back.
+            entries: tally.0 + 1,
             logical_bytes: tally.1,
         },
     )

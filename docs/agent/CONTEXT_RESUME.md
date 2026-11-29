@@ -58,9 +58,11 @@ scans are routed to the walker BEFORE ensure_helper (no UAC prompt, fallbackReas
 bench-mft has two modes - parity (default, 100k fixture, exact counts + root logical) and
 --whole-volume [drive] (single-pass stream, speed gate >= 333k entries/s, 1% count-drift sanity,
 no huge tree built). T4a/T4b/T4c committed (96857b0, 6a805a8, d7ef858; memory 38735c4, ba572e4).
-PHASE 6 CLOSED 2026-11-18 (owner-approved Phase 7 in the same turn). T4 speed number DEFERRED, not
-passed: it is OPEN QUESTION Q4 (docs/agent/OPEN_QUESTIONS.md) with the exact elevated command; parity
-passed exactly. Never claim the MFT speed gate as met until Q4 is answered.
+PHASE 6 CLOSED 2026-11-18 (owner-approved Phase 7 in the same turn). T4 speed number DEFERRED at the time:
+it is OPEN QUESTION Q4 (docs/agent/OPEN_QUESTIONS.md) with the exact elevated command; parity
+passed exactly. Q4 WAS MEASURED ON 2026-11-29 AND FAILED (225,012 entries/s vs the 333k gate, drift
+4.283%) — it is still OPEN and needs an owner decision (optimize the stream / lower the gate / drop MFT,
+plus a drift-metric decision). Never claim the MFT speed gate as met.
 PHASE 7 COMPLETE (owner-approved 2026-11-19; T2 Nebula skipped by owner). Built: Strata layered
 treemap end to end (bytemap-core::strata squarified layout in a normalized 10000-unit canvas, depth
 1..=4 default 3, 4000-tile budget, MAX_CHILDREN 32, packed LE v1 + node_strata command; src/strata.ts
@@ -108,8 +110,9 @@ Tauri CLI v2.12.4 template with ONE change (currentUser dir -> $LOCALAPPDATA\Pro
 bundle.windows.nsis.template. Verified on this machine: silent install -> Programs\ByteMap (exes + uninstall.exe), HKCU
 InstallLocation + both shortcuts point there, app launches as ByteMap; reinstall reuses the folder; uninstall removes the
 whole program folder + key + shortcuts while dummy snapshots/exports in %LOCALAPPDATA%\ByteMap SURVIVE. Installer
-2,528,779 bytes SHA256 00CB3699...859E. Q6 (elevated USN proof) and Q4 (MFT whole-volume speed gate) are STILL OUTSTANDING
-and must not be claimed met. P9.T5 DONE (2026-11-28, owner chose a current-machine test instead of a VM): rebuilt installer
+2,528,779 bytes SHA256 00CB3699...859E. Q6 (elevated USN proof) is CLOSED as of 2026-11-29 (see the Q6 paragraph
+at the end of this file); Q4 (MFT whole-volume speed gate) is STILL OUTSTANDING — measured 2026-11-29 and FAILING
+(225,012 entries/s vs 333k, drift 4.283%), so it must not be claimed met. P9.T5 DONE (2026-11-28, owner chose a current-machine test instead of a VM): rebuilt installer
 2,528,781 bytes SHA256 8AF484BE...B9A0 (superseded by Q8.B); silent
 install exit 0 (no UAC), installed %LOCALAPPDATA%\ByteMap with bytemap.exe + helper + uninstall.exe, HKCU key, Desktop +
 Start Menu shortcuts; all NotSigned; installed app has the T4 asset key; helper still requireAdministrator; app launched
@@ -165,7 +168,7 @@ with an explicit truncated/totalRows; refused while a scan runs, with no tree, o
 toolbar, CSV in the Action Hub, notice with counts + full path. categorizer::{category_name,tier_name} are public now (unknown
 tier reads "unknown"). Tests: bytemap lib 21 (7 new), vitest 46 (6 new), workspace tests + clippy + fmt + build green,
 scripts/check.ps1 ALL CHECKS PASSED (2026-11-26).
-P8.T3 DONE (2026-11-25, code + tests + gate; owner elevated proof pending = Q6): USN refresh is
+P8.T3 DONE (2026-11-25, code + tests + gate; owner elevated proof was Q6, CLOSED 2026-11-29): USN refresh is
 PATH-based (snapshots store no file ids) — helper resolves journal entries with an uncached path resolver, stats each path and
 streams UsnChange frames (protocol v3: 5 UsnRequest, 6 UsnCheckpoint, 7 UsnChange, 8 UsnDone); bytemap-core::refresh applies an
 order-independent fact list to the snapshot tree (case-insensitive paths, whole-subtree removal, MAX_REFRESH_CHANGES 500k);
@@ -206,5 +209,42 @@ Non-negotiables:
   @types/react, @types/react-dom, @tauri-apps/api, @tauri-apps/cli (dev), vitest (dev);
   Rust: tauri, tauri-build, serde, serde_json (src-tauri only). zustand approved + installed in Phase 2.
 - Check: scripts/check.ps1 (fmt, check, clippy -D warnings, test, npm build, vitest).
-- Open item: Q4 = P6.T4 whole-volume speed gate (owner elevated run) — still unmeasured, see OPEN_QUESTIONS.md. Q6 = P8.T3 USN refresh runtime proof (owner elevated run) — code proven by tests, no journal read yet. P6.T0 signing decision CLOSED (deferred to P9.T3).
+- Open item: Q4 = P6.T4 whole-volume speed gate — MEASURED 2026-11-29 AND FAILED (225,012 entries/s vs 333k, drift 4.283%); still open, needs an owner decision (optimize the stream / lower the gate / drop MFT, plus a drift-metric decision), see OPEN_QUESTIONS.md. Q6 = P8.T3 USN refresh runtime proof — CLOSED 2026-11-29 (real elevated refresh + folder-rename refusal through the app). P6.T0 signing decision CLOSED (deferred to P9.T3).
 - Windows 11 is the target; Win10 = best-effort flat fallback, untested.
+
+## 2026-11-29 — Q6 CLOSED, Q4 measured and failing (owner-approved fix task)
+
+Q6 (elevated USN refresh proof) is CLOSED. The whole sequence ran through the real app on real `C:\`:
+MFT scan -> save (`refreshable=true`) -> create/append/delete/rename a FILE -> Refresh
+(`added 5, removed 2, updated 6, unresolved 0, facts 22`, new snapshot, refreshed tree loaded) ->
+rename a FOLDER -> Refresh REFUSED with `a folder was renamed or moved since this snapshot; run a full
+scan`, file untouched. Driving the UI needed the WebView2 CDP port: wry OVERRIDES
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, so the only way is a temporary `additionalBrowserArgs` in
+`tauri.conf.json` (reverted afterwards — `tauri.conf.json` is back to the committed state). The Tauri
+Channel callback receives `{index, message}` where `message` is an OBJECT, not a JSON string; a driver
+that does `JSON.parse(raw.message)` silently never sees the event.
+
+Two real bugs were found and fixed (both committed):
+1. **The helper pipe was unreachable from the app.** It was created with `NULL` security attributes, so it
+   carried an elevated process's default DACL plus a High mandatory label; the Medium-integrity app got
+   `ERROR_ACCESS_DENIED`, `MftClient::connect` failed, and EVERY MFT scan silently fell back to the walker
+   (all tests passed anyway). Fix: SDDL
+   `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<user SID>)S:(ML;;NW;;;ME)` -> `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+   `OW` does NOT work: an elevated token's owner is Administrators and a Medium admin token holds that
+   group deny-only. The SID comes from `OpenProcessToken` + `GetTokenInformation(TokenUser)` into an
+   **8-byte-aligned** buffer (`[u8; 256]` tripped `STATUS_STACK_BUFFER_OVERRUN` on the misaligned
+   `*const TOKEN_USER` cast in debug).
+2. **`Done.entries` was one short.** The volume path sent the synthesized root record but started its tally
+   at 0, so `bench-mft` refused the stream (`helper tally mismatch: done=1754941 wire=1754942`). Volume
+   tally now starts at 1; the subtree path sends `tally.0 + 1`.
+Also: `bench-mft` now ignores `WireFrame::UsnCheckpoint`, which Phase 8 added after the bench was written.
+
+Q4 (MFT whole-volume speed gate) was measured for the first time and FAILED:
+`[mft] entries=1755320 stream_ms=7801 entries/s=225012` vs `[walker] entries=1683228 elapsed_ms=53708
+entries/s=31340` -> `count_drift=4.283% sanity=FAILED speed_gate=FAILED (target >= 333k entries/s)`.
+MFT is 7.2x faster than the walker but below the written gate, so Q4 STAYS OPEN and nothing was relaxed.
+Owner decision needed: (a) optimize the record stream (one frame per entry over a 4 KB pipe: batch frames,
+bigger buffers, fewer allocations), lower the gate, or drop MFT for v0.1.0; (b) redefine the drift metric,
+which compares MFT names against walker names (denied dirs, reparse points, hardlink names) and is not a
+like-for-like 1% check. Gate after the fixes: `scripts/check.ps1` ALL CHECKS PASSED (vitest 7 files /
+63 tests in 599 ms), helper 22/22, clippy + fmt clean.

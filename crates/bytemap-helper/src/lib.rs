@@ -99,8 +99,16 @@ mod pipe {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -108,6 +116,7 @@ mod pipe {
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use crate::mft;
     use crate::parent_alive;
@@ -273,12 +282,87 @@ mod pipe {
         Err(err)
     }
 
+    /// SDDL applied to the pipe. The default descriptor of an elevated
+    /// process carries a High mandatory label, which makes a Medium client
+    /// (the ByteMap app) fail `CreateFileW` with `ERROR_ACCESS_DENIED` -
+    /// silently forcing every MFT scan back to the walker and making USN
+    /// Refresh impossible. Grant SYSTEM, Administrators and the current
+    /// user full access, and set the label to Medium / no-write-up so the
+    /// non-elevated app can connect while lower-integrity processes cannot.
+    ///
+    /// The user SID is used, not `OW`: an elevated token's owner is the
+    /// Administrators group, and a Medium admin token holds that group
+    /// deny-only, so an `OW` grant would never match the app.
+    fn pipe_sddl() -> io::Result<String> {
+        let sid = current_user_sid_string()?;
+        Ok(format!(
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"
+        ))
+    }
+
+    fn current_user_sid_string() -> io::Result<String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // 256 bytes, 8-byte aligned: TOKEN_USER contains pointers, and the
+        // debug runtime rejects a misaligned `*const TOKEN_USER` cast.
+        let mut buffer = [0u64; 32];
+        let mut needed = 0u32;
+        let queried = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+                &mut needed,
+            )
+        };
+        let query_error = io::Error::last_os_error();
+        unsafe { CloseHandle(token) };
+        if queried == 0 {
+            return Err(query_error);
+        }
+        // SAFETY: on success GetTokenInformation filled TOKEN_USER at the
+        // start of the (aligned) buffer; 256 bytes always cover a SID.
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        let mut wide: *mut u16 = std::ptr::null_mut();
+        let converted = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut wide) };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = unsafe { (0..).take_while(|&i| *wide.add(i) != 0).count() };
+        let text = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(wide, len)) };
+        unsafe { LocalFree(wide.cast()) };
+        Ok(text)
+    }
+
     /// Create one pipe instance. `nMaxInstances = 1` plus
     /// `FILE_FLAG_FIRST_PIPE_INSTANCE`: a busy server makes extra clients
     /// fail with `ERROR_PIPE_BUSY`, and a second server process cannot
     /// create the pipe at all.
     fn create_pipe_instance(name: &str) -> io::Result<HANDLE> {
         let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        let sddl = pipe_sddl()?;
+        let sddl: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
@@ -288,11 +372,14 @@ mod pipe {
                 4096,
                 4096,
                 0,
-                std::ptr::null(),
+                &attributes,
             )
         };
+        let error = io::Error::last_os_error();
+        // The descriptor is copied into the pipe object by the call.
+        unsafe { LocalFree(descriptor) };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            return Err(error);
         }
         Ok(handle)
     }
