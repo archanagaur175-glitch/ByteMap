@@ -1,22 +1,32 @@
 # Open Questions (for the owner — answered questions move to DECISIONS.md)
 
 - Q2 CLOSED (2026-11-17): P1.T7 spike ran by the owner — 527,391 entries/s on real C: (1.73M entries, 3.28 s scan). MFT feasible; see DECISIONS.md.
-- Q4 OPEN - MEASURED AND FAILED (2026-11-29): the P6.T4 whole-volume gate was run for the first time on
-  this machine (release helper + release bench, real `C:\`, helper already elevated):
-  `[mft] volume=C:\ entries=1755320 logical=313469981612 stream_ms=7801 entries/s=225012`
-  `[walker] volume=C:\ entries=1683228 (files=1418525 dirs=264703 denied=552) elapsed_ms=53708 entries/s=31340`
-  `BENCH-MFT mode=whole-volume walker_entries=1683228 walker_per_sec=31340 mft_entries=1755320 mft_stream_ms=7801 mft_per_sec=225012 count_drift=4.283% sanity=FAILED speed_gate=FAILED (target >= 333k entries/s)`
-  So MFT is **7.2x faster than the walker** (225,012 vs 31,340 entries/s) but **below the 333k gate**, and
-  `count_drift` is 4.283% against a 1% sanity limit. Q4 stays OPEN and the speed gate must NOT be claimed
-  met. Two separate things need an owner decision:
-  (a) speed: 225k/s is measured with the helper writing one `Record` frame per entry through a 4 KB pipe.
-  Options: optimize the stream (batch frames / larger pipe buffers / fewer per-record allocations), lower
-  the gate to a number this machine proves, or drop the MFT tier for v0.1.0 and ship the walker.
-  (b) drift: MFT counts 1,755,320 entries vs the walker's 1,683,228. The gap is expected in direction -
-  MFT sees names the walker skips (denied dirs, reparse points, hardlink names) - but 4.283% is not
-  "drift", it is a different metric. Either the sanity check is redefined with owner approval (e.g.
-  compare against an MFT-derived expectation, or widen to a documented bound), or the tier is declared
-  not parity-checkable and the bench reports the counts without a pass/fail. Do not silently relax it.
+- Q4 OPEN - STREAM OPTIMIZED, GATE NOT RELIABLY MET (re-measured 2026-12-01): the record stream was
+  optimized as the owner directed (batch frames, bigger pipe buffers, fewer per-record syscalls) and
+  re-measured on the same machine. What changed: the helper writes one ~256 KB batch per `write_all`
+  (`mft::FrameBatch`; 516 pipe writes for 1.75M records instead of ~1.7M), the pipe is 64 KB per direction,
+  and the client reads through a 256 KB `BufReader` with a reused decode buffer (`proto::read_frame_into`).
+  Evidence the stream is no longer the cost: client CPU 2.11 s -> 0.25 s, pipe reads 1.27M -> 1,023, helper
+  writes 1.67M -> 516.
+  Measured (release helper + release bench, real `C:\`, 1,742,700 entries):
+  `[mft] entries=1742700 stream_ms=5375 entries/s=324223` (full run, `speed_gate=FAILED`)
+  `[mft] entries=1742699 stream_ms=5850 entries/s=297897` (full run, `speed_gate=FAILED`)
+  `--mft-only`: 293,235 (cold helper) then 352,915 and 355,725 (warm helper) entries/s.
+  `[walker] entries=1670493 ... entries/s=10768` / `57423`; `gap=72207 gap_pct=4.322%
+  walker_denied=557 sanity=explained` under the owner-approved explain-and-bound rule (MFT >= walker,
+  gap <= 5%). The old "4.283% drift" was never drift: the tiers enumerate different populations.
+  So ~300k-356k entries/s: the gate is crossed on warm runs and missed on cold ones. NOT claimed met.
+  Where the time goes (throwaway elevated probe, deleted after use): `MftScan::new` pass 1 = 2,162 ms;
+  `next_chunk` pass 2 = 1,797 ms; `Mft::new` one pass = 2,363 ms at 2,360 MB resident, `files()` = 21 ms.
+  The 333k gate itself came from the P1.T7 spike, which timed ONLY the `next_chunk` loop and excluded
+  `MftScan::new` (its "volume opened in 3.36 s" was printed separately), so 333k was never end to end.
+  Owner decision needed (do not guess):
+  (a) accept the tier as is: ~300k-356k/s end to end, ~2x the walker by 5-30x, below 333k on a cold cache;
+  (b) switch the whole-volume path to `Mft::new` (single `$MFT` pass, ~2.4 GB resident in the elevated
+      helper on this volume, scales with MFT size) - projected ~430k/s end to end, a real memory-for-speed
+      trade that needs an explicit owner call;
+  (c) define the gate the way the spike measured it (exclude the index build) - a metric change that is
+      only legitimate if the owner says the gate was always meant that way.
 - Q5 CLOSED (2026-11-19): snapshot codec = **hand-rolled versioned packed LE** (u16 version header, string
   arena, node arena, category map, scan metadata) compressed with **zstd** (already a workspace dep, used by
   bytemap-actions), same style as the view/orbit/strata codecs. bincode is NOT used: 3.0.0 (2025-12-16) is a

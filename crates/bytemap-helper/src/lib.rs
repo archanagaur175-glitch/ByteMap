@@ -122,6 +122,11 @@ mod pipe {
     use crate::parent_alive;
     use crate::proto::{self, Frame, HandshakeError};
 
+    /// Named-pipe buffer hint, one per direction. Windows treats it as a
+    /// hint, but 64 KB means a 256 KB record batch (see `mft::FrameBatch`)
+    /// crosses the pipe in a handful of transfers instead of dozens.
+    const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
     /// Serve clients one at a time until `shutdown` is seen between
     /// clients, or — when a parent pid is being watched — until that
     /// process is gone (P6.T4a). A watcher thread detects the death and
@@ -369,8 +374,13 @@ mod pipe {
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 1,
-                4096,
-                4096,
+                // 64 KB each way: the record stream writes ~256 KB batches
+                // (see `mft::FrameBatch`), so the pipe needs room to carry a
+                // batch in a few transfers. Measured on a 1.75M-entry volume:
+                // ~1,000 pipe reads for the whole stream, versus ~1.7M when
+                // every frame was its own write (Q4).
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
                 0,
                 &attributes,
             )

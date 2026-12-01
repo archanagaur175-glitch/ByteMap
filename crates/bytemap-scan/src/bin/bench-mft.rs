@@ -12,11 +12,16 @@
 //! 2. **Speed (`--whole-volume [drive]`)** — streams a whole volume
 //!    (default: `%SystemDrive%\`) through the helper's single-pass fast
 //!    path and requires >= 333k entries/s, the gate number from the P1.T7
-//!    spike. The walker scans the same volume for comparison; because a
-//!    live volume changes between the two scans, only the raw counts are
-//!    compared (<= 1% drift), never exact parity.
+//!    spike. The walker scans the same volume for comparison; because the two
+//!    tiers enumerate different populations (the walker skips denied dirs,
+//!    reparse points and duplicate hardlink names), the check is
+//!    "MFT >= walker and the gap is explained", bounded at 5% - not parity.
 //!
 //!        cargo run --release -p bytemap-scan --bin bench-mft -- --whole-volume
+//!
+//!    Add `--mft-only` to skip the walker tier and report speed alone: that
+//!    turns a ~60 s run into ~12 s for tuning the stream, with
+//!    `sanity=not_checked` because the population check needs both tiers.
 //!
 //! Both modes need the elevated helper; when none is serving, this bin
 //! starts one with `runas` (UAC prompt). RUN BY THE OWNER.
@@ -42,7 +47,14 @@ fn system_drive() -> String {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Speed-only iteration: skip the walker comparison scan. The comparison
+    // costs ~40 s and is unnecessary while tuning the stream; the sanity
+    // check needs both tiers, so it is reported as not_checked. Removed
+    // before the `--whole-volume` drive lookup so it is never read as a
+    // drive name.
+    let mft_only = args.iter().any(|arg| arg == "--mft-only");
+    args.retain(|arg| arg != "--mft-only");
     let whole_volume = args
         .iter()
         .position(|arg| arg == "--whole-volume")
@@ -55,7 +67,7 @@ fn main() {
             } else {
                 format!("{drive}\\")
             };
-            run_whole_volume(&root)
+            run_whole_volume(&root, mft_only)
         }
         None => run_fixture(),
     };
@@ -252,7 +264,7 @@ fn run_fixture() -> bool {
 }
 
 /// Mode 2: the speed gate on a whole volume.
-fn run_whole_volume(root: &str) -> bool {
+fn run_whole_volume(root: &str, mft_only: bool) -> bool {
     let path = Path::new(root).to_path_buf();
     if !path.is_dir() {
         eprintln!(
@@ -279,6 +291,19 @@ fn run_whole_volume(root: &str) -> bool {
         path.display()
     );
 
+    let speed_ok = mft_per_sec >= 333_000;
+    if mft_only {
+        // Tuning mode: no walker, so no population check. Report speed only.
+        println!(
+            "BENCH-MFT mode=whole-volume mft_only=1 volume={} mft_entries={mft_entries} \
+             mft_stream_ms={stream_ms} mft_per_sec={mft_per_sec} sanity=not_checked \
+             speed_gate={} (target >= 333k entries/s)",
+            path.display(),
+            if speed_ok { "passed" } else { "FAILED" }
+        );
+        return speed_ok;
+    }
+
     // --- Tier B: walker on the same volume, for comparison only ---
     let (walker_tree, walker_stats) = match walker_scan(&path) {
         Ok(pair) => pair,
@@ -298,18 +323,27 @@ fn run_whole_volume(root: &str) -> bool {
         walker_stats.elapsed_ms
     );
 
-    // Live-volume sanity: the two scans ran minutes apart and the volume
-    // changed, so exact parity is impossible. Only flags a wild divergence.
-    let drift = walker_entries.abs_diff(mft_entries) as f64 / walker_entries.max(1) as f64;
-    let sanity_ok = drift <= 0.01;
-    let speed_ok = mft_per_sec >= 333_000;
+    // Live-volume population check, NOT parity (Q4; owner-approved change
+    // 2026-11-30). The tiers deliberately enumerate different populations:
+    // MFT counts every live directory entry, while the walker skips what it
+    // cannot read (`denied`), never descends reparse points, and counts a
+    // hardlink-deduped file once. So "MFT >= walker" is the invariant that
+    // matters; a gap the other way would mean the fast path lost entries.
+    let gap: i64 = mft_entries as i64 - walker_entries as i64;
+    let gap_pct = gap as f64 / walker_entries.max(1) as f64 * 100.0;
+    // Documented bound, not parity: this machine's gap is ~4.3%, all of it
+    // attributable to the skips above. A wider gap deserves investigation,
+    // so it fails rather than being explained away.
+    const EXPLAINED_GAP_PCT: f64 = 5.0;
+    let sanity_ok = gap >= 0 && gap_pct <= EXPLAINED_GAP_PCT;
     println!(
         "BENCH-MFT mode=whole-volume volume={} walker_entries={walker_entries} walker_per_sec={walker_per_sec} \
          mft_entries={mft_entries} mft_stream_ms={stream_ms} mft_per_sec={mft_per_sec} \
-         count_drift={:.3}% sanity={} speed_gate={} (target >= 333k entries/s)",
+         gap={gap} gap_pct={gap_pct:.3}% walker_denied={} sanity={} (explained = MFT >= walker and the gap is \
+         denied/reparse/hardlink names, bound {EXPLAINED_GAP_PCT}%) speed_gate={} (target >= 333k entries/s)",
         path.display(),
-        drift * 100.0,
-        if sanity_ok { "ok" } else { "FAILED" },
+        walker_stats.denied,
+        if sanity_ok { "explained" } else { "FAILED" },
         if speed_ok { "passed" } else { "FAILED" }
     );
     sanity_ok && speed_ok

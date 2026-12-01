@@ -56,13 +56,19 @@ Owner approved the gate adjustment (option A) and P6.T4d is done: helper single-
 DRIVE ROOTS only (root record 5 first, stream every live record, no index, no second pass); folder
 scans are routed to the walker BEFORE ensure_helper (no UAC prompt, fallbackReason names the rule);
 bench-mft has two modes - parity (default, 100k fixture, exact counts + root logical) and
---whole-volume [drive] (single-pass stream, speed gate >= 333k entries/s, 1% count-drift sanity,
-no huge tree built). T4a/T4b/T4c committed (96857b0, 6a805a8, d7ef858; memory 38735c4, ba572e4).
+--whole-volume [drive] (single-pass stream, speed gate >= 333k entries/s, explain-and-bound population
+check, no huge tree built; --mft-only skips the walker for ~12 s speed-only runs). T4a/T4b/T4c committed (96857b0, 6a805a8, d7ef858; memory 38735c4, ba572e4).
 PHASE 6 CLOSED 2026-11-18 (owner-approved Phase 7 in the same turn). T4 speed number DEFERRED at the time:
 it is OPEN QUESTION Q4 (docs/agent/OPEN_QUESTIONS.md) with the exact elevated command; parity
-passed exactly. Q4 WAS MEASURED ON 2026-11-29 AND FAILED (225,012 entries/s vs the 333k gate, drift
-4.283%) — it is still OPEN and needs an owner decision (optimize the stream / lower the gate / drop MFT,
-plus a drift-metric decision). Never claim the MFT speed gate as met.
+passed exactly. Q4 WAS RE-MEASURED ON 2026-12-01 AFTER THE STREAM OPTIMIZATION: the record stream is no
+longer the cost (batched 256 KB writes, 64 KB pipe, 256 KB client BufReader + reused decode buffer; client
+CPU 2.11 s -> 0.25 s, pipe reads 1.27M -> 1,023, helper writes 1.67M -> 516) and the tier now runs at
+~300k-356k entries/s end to end (324,223 / 297,897 on full runs; 293,235 cold, 352,915 and 355,725 warm
+with --mft-only), so the 333k gate is crossed on warm runs and missed on cold ones. It is still OPEN and
+the gate must never be claimed met. Remaining cost = TWO $MFT passes (MftScan::new 2,162 ms + next_chunk
+1,797 ms); Mft::new does one pass in 2,363 ms but holds 2,360 MB resident. The 333k gate came from the
+P1.T7 spike, which excluded MftScan::new, so it was never an end-to-end number. Owner decision pending:
+accept as is / switch the volume path to Mft::new (memory-for-speed) / redefine the gate like the spike.
 PHASE 7 COMPLETE (owner-approved 2026-11-19; T2 Nebula skipped by owner). Built: Strata layered
 treemap end to end (bytemap-core::strata squarified layout in a normalized 10000-unit canvas, depth
 1..=4 default 3, 4000-tile budget, MAX_CHILDREN 32, packed LE v1 + node_strata command; src/strata.ts
@@ -209,7 +215,7 @@ Non-negotiables:
   @types/react, @types/react-dom, @tauri-apps/api, @tauri-apps/cli (dev), vitest (dev);
   Rust: tauri, tauri-build, serde, serde_json (src-tauri only). zustand approved + installed in Phase 2.
 - Check: scripts/check.ps1 (fmt, check, clippy -D warnings, test, npm build, vitest).
-- Open item: Q4 = P6.T4 whole-volume speed gate — MEASURED 2026-11-29 AND FAILED (225,012 entries/s vs 333k, drift 4.283%); still open, needs an owner decision (optimize the stream / lower the gate / drop MFT, plus a drift-metric decision), see OPEN_QUESTIONS.md. Q6 = P8.T3 USN refresh runtime proof — CLOSED 2026-11-29 (real elevated refresh + folder-rename refusal through the app). P6.T0 signing decision CLOSED (deferred to P9.T3).
+- Open item: Q4 = P6.T4 whole-volume speed gate — RE-MEASURED 2026-12-01 after the stream optimization (~300k-356k entries/s end to end: 324,223 / 297,897 full runs, 352,915/355,725 warm `--mft-only`, 293,235 cold); the 333k gate is crossed warm and missed cold, so it must not be claimed met. Still open, needs an owner decision (accept as is / switch the volume path to `Mft::new` at ~2.4 GB resident / redefine the gate like the P1.T7 spike), see OPEN_QUESTIONS.md. Q6 = P8.T3 USN refresh runtime proof — CLOSED 2026-11-29 (real elevated refresh + folder-rename refusal through the app). P6.T0 signing decision CLOSED (deferred to P9.T3).
 - Windows 11 is the target; Win10 = best-effort flat fallback, untested.
 
 ## 2026-11-29 — Q6 CLOSED, Q4 measured and failing (owner-approved fix task)
@@ -239,10 +245,11 @@ Two real bugs were found and fixed (both committed):
    tally now starts at 1; the subtree path sends `tally.0 + 1`.
 Also: `bench-mft` now ignores `WireFrame::UsnCheckpoint`, which Phase 8 added after the bench was written.
 
-Q4 (MFT whole-volume speed gate) was measured for the first time and FAILED:
-`[mft] entries=1755320 stream_ms=7801 entries/s=225012` vs `[walker] entries=1683228 elapsed_ms=53708
-entries/s=31340` -> `count_drift=4.283% sanity=FAILED speed_gate=FAILED (target >= 333k entries/s)`.
-MFT is 7.2x faster than the walker but below the written gate, so Q4 STAYS OPEN and nothing was relaxed.
+Q4 (MFT whole-volume speed gate) was re-measured on 2026-12-01 after the stream optimization:
+`[mft] entries=1742700 stream_ms=5375 entries/s=324223` and `entries=1742699 stream_ms=5850
+entries/s=297897` on full runs; 352,915/355,725 warm and 293,235 cold with `--mft-only`; walker
+10,768-57,423 entries/s; `gap=72207 gap_pct=4.322% walker_denied=557 sanity=explained`. The tier is
+~10-30x the walker and straddles the 333k gate, so Q4 STAYS OPEN and nothing was relaxed.
 Owner decision needed: (a) optimize the record stream (one frame per entry over a 4 KB pipe: batch frames,
 bigger buffers, fewer allocations), lower the gate, or drop MFT for v0.1.0; (b) redefine the drift metric,
 which compares MFT names against walker names (denied dirs, reparse points, hardlink names) and is not a

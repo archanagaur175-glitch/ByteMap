@@ -5,7 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufReader};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::time::{Duration, Instant};
@@ -65,9 +65,21 @@ impl core::fmt::Display for MftClientError {
 impl std::error::Error for MftClientError {}
 
 /// One pipe connection to the helper: handshake done, ready for frames.
+///
+/// `stream` carries the request frames; `reader` is a buffered duplicate of
+/// the same handle for the reply stream. A whole-volume scan is millions of
+/// small records, and an unbuffered pipe would cost two syscalls per frame.
 pub struct MftClient {
     stream: File,
+    reader: BufReader<File>,
+    /// Reused decode buffer, so frames do not allocate one each (Q4).
+    payload: Vec<u8>,
 }
+
+/// Client read buffer. The helper writes ~256 KB batches (see
+/// `mft::FrameBatch`), so a matching buffer turns a batch into a couple of
+/// pipe reads instead of one read per frame.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 impl MftClient {
     /// Connect to the helper's pipe and handshake. Retries while the
@@ -89,8 +101,14 @@ impl MftClient {
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
+                let stream = unsafe { File::from_raw_handle(handle) };
+                // Duplicate handle for reads: one buffered reader, one
+                // unbuffered writer, so no `Read + Write` wrapper is needed.
+                let read_side = stream.try_clone().map_err(MftClientError::Io)?;
                 let mut client = Self {
-                    stream: unsafe { File::from_raw_handle(handle) },
+                    stream,
+                    reader: BufReader::with_capacity(READ_BUFFER_BYTES, read_side),
+                    payload: Vec::new(),
                 };
                 proto::handshake_client(&mut client.stream).map_err(MftClientError::Handshake)?;
                 return Ok(client);
@@ -147,7 +165,7 @@ impl MftClient {
     /// Read the next frame. A session always ends with `Done` or `Error`,
     /// so there is no EOF-as-success case: any read failure is an error.
     pub fn next_frame(&mut self) -> Result<Frame, MftClientError> {
-        proto::read_frame(&mut self.stream).map_err(MftClientError::Io)
+        proto::read_frame_into(&mut self.reader, &mut self.payload).map_err(MftClientError::Io)
     }
 }
 

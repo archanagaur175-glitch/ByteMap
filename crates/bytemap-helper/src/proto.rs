@@ -174,15 +174,39 @@ pub fn handshake_server(stream: &mut (impl Read + Write)) -> Result<(), Handshak
     }
 }
 
-/// Write one length-prefixed frame.
+/// Write one length-prefixed frame in a single `write_all`.
 pub fn write_frame(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
-    let payload = encode(frame);
-    stream.write_all(&(payload.len() as u32).to_le_bytes())?;
-    stream.write_all(&payload)
+    let mut wire = Vec::with_capacity(64);
+    encode_frame(&mut wire, frame);
+    stream.write_all(&wire)
+}
+
+/// Append one complete wire frame (4-byte length prefix + payload) to `out`.
+///
+/// This is the streaming primitive: a caller that appends many frames to one
+/// buffer and writes it in one `write_all` produces exactly the bytes of
+/// repeated [`write_frame`] calls, without a syscall or an allocation per
+/// frame. The record stream needs that: a whole volume is millions of frames.
+pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    encode_into(frame, out);
+    let len = (out.len() - start - 4) as u32;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 /// Read one length-prefixed frame.
 pub fn read_frame(stream: &mut impl Read) -> io::Result<Frame> {
+    let mut payload = Vec::new();
+    read_frame_into(stream, &mut payload)
+}
+
+/// Read one frame, reusing `payload` as the decode buffer.
+///
+/// The record stream is millions of frames, so a fresh allocation per frame
+/// is measurable: this keeps one buffer for the life of the reader. The
+/// buffer is only a scratch area - the returned `Frame` owns its strings.
+pub fn read_frame_into(stream: &mut impl Read, payload: &mut Vec<u8>) -> io::Result<Frame> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let len = u32::from_le_bytes(header);
@@ -192,72 +216,65 @@ pub fn read_frame(stream: &mut impl Read) -> io::Result<Frame> {
             format!("frame of {len} bytes exceeds the {MAX_FRAME_PAYLOAD}-byte cap"),
         ));
     }
-    let mut payload = vec![0u8; len as usize];
-    stream.read_exact(&mut payload)?;
-    decode(&payload)
+    payload.clear();
+    payload.resize(len as usize, 0);
+    stream.read_exact(payload)?;
+    decode(payload)
 }
 
-fn encode(frame: &Frame) -> Vec<u8> {
+/// Append the payload of one frame (no length prefix) to `out`.
+///
+/// Appending instead of returning a fresh `Vec` is what lets the record
+/// stream reuse a single buffer for a whole batch.
+fn encode_into(frame: &Frame, out: &mut Vec<u8>) {
     match frame {
         Frame::ScanRequest { path } => {
-            let mut v = Vec::with_capacity(3 + path.len());
-            v.push(OP_SCAN_REQUEST);
-            v.extend_from_slice(&(path.len() as u16).to_le_bytes());
-            v.extend_from_slice(path.as_bytes());
-            v
+            out.push(OP_SCAN_REQUEST);
+            out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
         }
         Frame::Record(rec) => {
-            let mut v = Vec::with_capacity(1 + 8 * 4 + 4 + 8 + 2 + rec.name.len());
-            v.push(OP_RECORD);
-            v.extend_from_slice(&rec.file_ref.to_le_bytes());
-            v.extend_from_slice(&rec.parent_ref.to_le_bytes());
-            v.extend_from_slice(&rec.logical_size.to_le_bytes());
-            v.extend_from_slice(&rec.allocated_size.to_le_bytes());
-            v.extend_from_slice(&rec.attributes.to_le_bytes());
-            v.extend_from_slice(&rec.mtime.to_le_bytes());
-            v.extend_from_slice(&(rec.name.len() as u16).to_le_bytes());
-            v.extend_from_slice(rec.name.as_bytes());
-            v
+            out.push(OP_RECORD);
+            out.extend_from_slice(&rec.file_ref.to_le_bytes());
+            out.extend_from_slice(&rec.parent_ref.to_le_bytes());
+            out.extend_from_slice(&rec.logical_size.to_le_bytes());
+            out.extend_from_slice(&rec.allocated_size.to_le_bytes());
+            out.extend_from_slice(&rec.attributes.to_le_bytes());
+            out.extend_from_slice(&rec.mtime.to_le_bytes());
+            out.extend_from_slice(&(rec.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(rec.name.as_bytes());
         }
         Frame::Done {
             entries,
             logical_bytes,
         } => {
-            let mut v = Vec::with_capacity(17);
-            v.push(OP_DONE);
-            v.extend_from_slice(&entries.to_le_bytes());
-            v.extend_from_slice(&logical_bytes.to_le_bytes());
-            v
+            out.push(OP_DONE);
+            out.extend_from_slice(&entries.to_le_bytes());
+            out.extend_from_slice(&logical_bytes.to_le_bytes());
         }
         Frame::Error { message } => {
-            let mut v = Vec::with_capacity(3 + message.len());
-            v.push(OP_ERROR);
-            v.extend_from_slice(&(message.len() as u16).to_le_bytes());
-            v.extend_from_slice(message.as_bytes());
-            v
+            out.push(OP_ERROR);
+            out.extend_from_slice(&(message.len() as u16).to_le_bytes());
+            out.extend_from_slice(message.as_bytes());
         }
         Frame::UsnRequest {
             path,
             journal_id,
             since_usn,
         } => {
-            let mut v = Vec::with_capacity(3 + path.len() + 16);
-            v.push(OP_USN_REQUEST);
-            v.extend_from_slice(&(path.len() as u16).to_le_bytes());
-            v.extend_from_slice(path.as_bytes());
-            v.extend_from_slice(&journal_id.to_le_bytes());
-            v.extend_from_slice(&since_usn.to_le_bytes());
-            v
+            out.push(OP_USN_REQUEST);
+            out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.extend_from_slice(&journal_id.to_le_bytes());
+            out.extend_from_slice(&since_usn.to_le_bytes());
         }
         Frame::UsnCheckpoint {
             journal_id,
             next_usn,
         } => {
-            let mut v = Vec::with_capacity(17);
-            v.push(OP_USN_CHECKPOINT);
-            v.extend_from_slice(&journal_id.to_le_bytes());
-            v.extend_from_slice(&next_usn.to_le_bytes());
-            v
+            out.push(OP_USN_CHECKPOINT);
+            out.extend_from_slice(&journal_id.to_le_bytes());
+            out.extend_from_slice(&next_usn.to_le_bytes());
         }
         Frame::UsnChange {
             path,
@@ -266,25 +283,21 @@ fn encode(frame: &Frame) -> Vec<u8> {
             logical,
             mtime,
         } => {
-            let mut v = Vec::with_capacity(3 + path.len() + 1 + 4 + 8 + 8);
-            v.push(OP_USN_CHANGE);
-            v.extend_from_slice(&(path.len() as u16).to_le_bytes());
-            v.extend_from_slice(path.as_bytes());
-            v.push(u8::from(*exists));
-            v.extend_from_slice(&attributes.to_le_bytes());
-            v.extend_from_slice(&logical.to_le_bytes());
-            v.extend_from_slice(&mtime.to_le_bytes());
-            v
+            out.push(OP_USN_CHANGE);
+            out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.push(u8::from(*exists));
+            out.extend_from_slice(&attributes.to_le_bytes());
+            out.extend_from_slice(&logical.to_le_bytes());
+            out.extend_from_slice(&mtime.to_le_bytes());
         }
         Frame::UsnDone {
             changes,
             unresolved,
         } => {
-            let mut v = Vec::with_capacity(17);
-            v.push(OP_USN_DONE);
-            v.extend_from_slice(&changes.to_le_bytes());
-            v.extend_from_slice(&unresolved.to_le_bytes());
-            v
+            out.push(OP_USN_DONE);
+            out.extend_from_slice(&changes.to_le_bytes());
+            out.extend_from_slice(&unresolved.to_le_bytes());
         }
     }
 }
@@ -476,6 +489,54 @@ mod tests {
             write_frame(&mut wire, &frame).unwrap();
             let decoded = read_frame(&mut Cursor::new(&wire)).unwrap();
             assert_eq!(decoded, frame);
+        }
+    }
+
+    #[test]
+    fn batched_frames_are_byte_identical_to_single_writes() {
+        let frames = [
+            Frame::Record(Record {
+                file_ref: 7,
+                parent_ref: 5,
+                logical_size: 10,
+                allocated_size: 0,
+                attributes: 0x20,
+                mtime: 0,
+                name: "a.txt".to_owned(),
+            }),
+            Frame::Record(Record {
+                file_ref: 8,
+                parent_ref: 5,
+                logical_size: 20,
+                allocated_size: 0,
+                attributes: 0x10,
+                mtime: 1,
+                name: "folder".to_owned(),
+            }),
+            Frame::Done {
+                entries: 3,
+                logical_bytes: 30,
+            },
+        ];
+
+        // One buffer, three frames, one write: the batch path.
+        let mut batched = Vec::new();
+        for frame in &frames {
+            encode_frame(&mut batched, frame);
+        }
+
+        // Three separate writes: the reference path.
+        let mut single = Vec::new();
+        for frame in &frames {
+            write_frame(&mut single, frame).unwrap();
+        }
+
+        assert_eq!(batched, single);
+
+        // And the batch still parses as the same frames in order.
+        let mut cursor = Cursor::new(&batched);
+        for frame in &frames {
+            assert_eq!(&read_frame(&mut cursor).unwrap(), frame);
         }
     }
 
