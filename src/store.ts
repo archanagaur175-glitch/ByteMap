@@ -10,6 +10,8 @@ import { parseStrata } from "./strata";
 import { refreshColors } from "./colors";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import { exportCsv, formatExportNotice } from "./export";
+import { applyScanEvent } from "./scanEvents";
+import type { ScanEvent } from "./scanEvents";
 import type { View, ViewItem } from "./parseView";
 import type { Diff } from "./diff";
 import type { Orbit } from "./orbit";
@@ -303,38 +305,14 @@ export const useStore = create<ByteMapState>((set, get) => ({
       // A live scan replaces snapshot mode (Rust clears its own flag too).
       loadedSnapshot: null, snapshotNotice: null, exportNotice: null,
     });
-    const channel = new Channel<string>();
-    channel.onmessage = (msg) => {
-      const event = JSON.parse(msg) as
-        | { type: "progress" } & Progress
-        | { type: "complete"; rootId: number | null } & Progress
-        | { type: "cancelled" }
-        | { type: "error"; message: string };
-      switch (event.type) {
-        case "progress":
-          set({
-            progress: {
-              files: event.files,
-              dirs: event.dirs,
-              denied: event.denied,
-              elapsedMs: event.elapsedMs,
-            },
-          });
-          break;
-        case "complete": {
-          const rootId = event.rootId ?? null;
-          set({ phase: "done", progress: null, rootId, tailName: "root" });
-          if (rootId !== null) {
-            void get().openNode(rootId);
-          }
-          break;
-        }
-        case "cancelled":
-          set({ phase: "idle", progress: null });
-          break;
-        case "error":
-          set({ phase: "error", error: event.message, progress: null });
-          break;
+    const channel = new Channel<ScanEvent>();
+    channel.onmessage = (event) => {
+      // Tauri hands over the already-parsed event object (see scanEvents.ts);
+      // parsing it again would throw and silently drop every scan event.
+      const { patch, openRoot } = applyScanEvent(event);
+      set(patch);
+      if (openRoot !== null) {
+        void get().openNode(openRoot);
       }
     };
     try {

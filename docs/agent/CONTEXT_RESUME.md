@@ -257,3 +257,21 @@ bigger buffers, fewer allocations), lower the gate, or drop MFT for v0.1.0; (b) 
 which compares MFT names against walker names (denied dirs, reparse points, hardlink names) and is not a
 like-for-like 1% check. Gate after the fixes: `scripts/check.ps1` ALL CHECKS PASSED (vitest 7 files /
 63 tests in 599 ms), helper 22/22, clippy + fmt clean.
+
+S1 (2026-12-01) - THE SCAN UI HAD NEVER WORKED. The owner clicked Scan in
+`C:\Users\archa\Documents` and the window sat on `Cancel` forever (no progress, no tree, no error).
+It was not a hang: `bench-walk` scans the 100k fixture in 1.49 s and the app's job thread always
+finished. The cause was a Tauri contract mismatch in `src/store.ts`: a `Channel` delivers
+`{message, index}` where `message` is the ALREADY-PARSED object (tauri 2.12.5 evals
+`runCallback(id, { message: <raw json>, index: n })`), but the store called `JSON.parse(msg)`, which
+throws `SyntaxError: "[object Object]" is not valid JSON` inside the callback. Every
+progress/complete/cancelled/error event was dropped before `set()`, so `phase` stuck at `scanning`.
+The 11/29 Q6 log had already recorded that gotcha; it was never applied to the only Channel consumer
+in the app. Fix: `src/scanEvents.ts` (the `ScanEvent` union + pure `applyScanEvent -> {patch,
+openRoot}`), `store.ts` consumes the object (`new Channel<ScanEvent>()`, no parse), and
+`commands.rs` logs channel send failures instead of `let _ =`. `src/scanEvents.test.ts` (11 tests)
+reproduces Tauri's frame and guards the wiring. Verified on the release build via UI Automation:
+Documents -> `42,920 files, 3,993 folders` at t+2 s, `3,08,203 / 36,154` at t+9 s, done in 11-24 s
+with 45 root items. NEVER re-introduce `JSON.parse` on a Channel payload; the scan events are objects.
+Installer 2,532,214 B `F589F1E2...1938`, portable zip 3,518,424 B `D0A09694...77DB` (rebuilt from
+this tree); the INSTALLED copy is still the 11/28 build and needs a reinstall.

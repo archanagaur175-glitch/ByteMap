@@ -307,10 +307,17 @@ pub fn run_scan_job(
     }
     let throttle = std::sync::Mutex::new(Throttle::new(Duration::from_millis(50)));
     let progress_channel = on_event.clone();
+    // A closed channel (window gone, JS callback thrown) used to fail silently,
+    // which looks exactly like a scan that never progresses. Say it once.
+    let progress_warned = std::sync::atomic::AtomicBool::new(false);
     let progress: &dyn Fn(ScanProgress) = &move |p| {
         if throttle.lock().unwrap().ready(Instant::now()) {
             let body = InvokeResponseBody::Json(progress_event(p).to_string());
-            let _ = progress_channel.send(body);
+            if let Err(e) = progress_channel.send(body) {
+                if !progress_warned.swap(true, Ordering::Relaxed) {
+                    eprintln!("[scan] progress channel closed: {e}");
+                }
+            }
         }
     };
 
@@ -359,7 +366,9 @@ pub fn run_scan_job(
         }
     };
     let body = InvokeResponseBody::Json(event.to_string());
-    let _ = on_event.send(body);
+    if let Err(e) = on_event.send(body) {
+        eprintln!("[scan] channel closed before the final event: {e}");
+    }
 }
 
 /// Result of one scan attempt, already tier-tagged.
