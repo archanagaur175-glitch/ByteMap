@@ -60,15 +60,15 @@ bench-mft has two modes - parity (default, 100k fixture, exact counts + root log
 check, no huge tree built; --mft-only skips the walker for ~12 s speed-only runs). T4a/T4b/T4c committed (96857b0, 6a805a8, d7ef858; memory 38735c4, ba572e4).
 PHASE 6 CLOSED 2026-11-18 (owner-approved Phase 7 in the same turn). T4 speed number DEFERRED at the time:
 it is OPEN QUESTION Q4 (docs/agent/OPEN_QUESTIONS.md) with the exact elevated command; parity
-passed exactly. Q4 WAS RE-MEASURED ON 2026-12-01 AFTER THE STREAM OPTIMIZATION: the record stream is no
-longer the cost (batched 256 KB writes, 64 KB pipe, 256 KB client BufReader + reused decode buffer; client
-CPU 2.11 s -> 0.25 s, pipe reads 1.27M -> 1,023, helper writes 1.67M -> 516) and the tier now runs at
-~300k-356k entries/s end to end (324,223 / 297,897 on full runs; 293,235 cold, 352,915 and 355,725 warm
-with --mft-only), so the 333k gate is crossed on warm runs and missed on cold ones. It is still OPEN and
-the gate must never be claimed met. Remaining cost = TWO $MFT passes (MftScan::new 2,162 ms + next_chunk
-1,797 ms); Mft::new does one pass in 2,363 ms but holds 2,360 MB resident. The 333k gate came from the
-P1.T7 spike, which excluded MftScan::new, so it was never an end-to-end number. Owner decision pending:
-accept as is / switch the volume path to Mft::new (memory-for-speed) / redefine the gate like the spike.
+passed exactly. Q4 WAS CLOSED ON 2026-12-01: the whole-volume path now loads `$MFT` in ONE pass with
+`ntfs_reader::Mft::new` (owner-approved) and streams every live record from memory, so the tier no longer
+pays for the second `$MFT` read. Gate run (real C:, 1,743,791 entries): `[mft] stream_ms=4276
+entries/s=407808` -> `speed_gate=passed`, `sanity=explained` (gap 4.320%, walker_denied 557); two other
+full runs passed at 532,124 and 465,376; `--mft-only` 395k-543k. Recorded honestly: two full runs of the
+same binary measured 258k/48k because the walker tier had just evicted the 2.4 GB `$MFT` from the OS
+cache, so the gate is met on a normal run but is cache-sensitive at this MFT size. Cost: ~2,360 MB
+resident in the elevated helper during a volume scan (released after); if the `$MFT` cannot be allocated
+(`try_reserve` -> AllocationTooLarge) the helper falls back to the two-pass stream (~300k).
 PHASE 7 COMPLETE (owner-approved 2026-11-19; T2 Nebula skipped by owner). Built: Strata layered
 treemap end to end (bytemap-core::strata squarified layout in a normalized 10000-unit canvas, depth
 1..=4 default 3, 4000-tile budget, MAX_CHILDREN 32, packed LE v1 + node_strata command; src/strata.ts
@@ -117,8 +117,9 @@ bundle.windows.nsis.template. Verified on this machine: silent install -> Progra
 InstallLocation + both shortcuts point there, app launches as ByteMap; reinstall reuses the folder; uninstall removes the
 whole program folder + key + shortcuts while dummy snapshots/exports in %LOCALAPPDATA%\ByteMap SURVIVE. Installer
 2,528,779 bytes SHA256 00CB3699...859E. Q6 (elevated USN proof) is CLOSED as of 2026-11-29 (see the Q6 paragraph
-at the end of this file); Q4 (MFT whole-volume speed gate) is STILL OUTSTANDING — measured 2026-11-29 and FAILING
-(225,012 entries/s vs 333k, drift 4.283%), so it must not be claimed met. P9.T5 DONE (2026-11-28, owner chose a current-machine test instead of a VM): rebuilt installer
+at the end of this file); Q4 (MFT whole-volume speed gate) is CLOSED as of 2026-12-01 — single-pass
+`Mft::new` load, gate run 407,808 entries/s (`speed_gate=passed`), 532,124 and 465,376 on two other runs,
+with the cache-sensitivity caveat recorded in OPEN_QUESTIONS.md. P9.T5 DONE (2026-11-28, owner chose a current-machine test instead of a VM): rebuilt installer
 2,528,781 bytes SHA256 8AF484BE...B9A0 (superseded by Q8.B); silent
 install exit 0 (no UAC), installed %LOCALAPPDATA%\ByteMap with bytemap.exe + helper + uninstall.exe, HKCU key, Desktop +
 Start Menu shortcuts; all NotSigned; installed app has the T4 asset key; helper still requireAdministrator; app launched
@@ -215,7 +216,7 @@ Non-negotiables:
   @types/react, @types/react-dom, @tauri-apps/api, @tauri-apps/cli (dev), vitest (dev);
   Rust: tauri, tauri-build, serde, serde_json (src-tauri only). zustand approved + installed in Phase 2.
 - Check: scripts/check.ps1 (fmt, check, clippy -D warnings, test, npm build, vitest).
-- Open item: Q4 = P6.T4 whole-volume speed gate — RE-MEASURED 2026-12-01 after the stream optimization (~300k-356k entries/s end to end: 324,223 / 297,897 full runs, 352,915/355,725 warm `--mft-only`, 293,235 cold); the 333k gate is crossed warm and missed cold, so it must not be claimed met. Still open, needs an owner decision (accept as is / switch the volume path to `Mft::new` at ~2.4 GB resident / redefine the gate like the P1.T7 spike), see OPEN_QUESTIONS.md. Q6 = P8.T3 USN refresh runtime proof — CLOSED 2026-11-29 (real elevated refresh + folder-rename refusal through the app). P6.T0 signing decision CLOSED (deferred to P9.T3).
+- Open item: Q4 = P6.T4 whole-volume speed gate — CLOSED 2026-12-01 (single-pass `Mft::new`; gate run 407,808 entries/s `speed_gate=passed`, also 532,124 and 465,376; `--mft-only` 395k-543k; ~2.36 GB resident in the helper during a scan; cache-sensitivity caveat and the two failing runs recorded in OPEN_QUESTIONS.md). Q6 = P8.T3 USN refresh runtime proof — CLOSED 2026-11-29 (real elevated refresh + folder-rename refusal through the app). P6.T0 signing decision CLOSED (deferred to P9.T3).
 - Windows 11 is the target; Win10 = best-effort flat fallback, untested.
 
 ## 2026-11-29 — Q6 CLOSED, Q4 measured and failing (owner-approved fix task)
@@ -245,11 +246,12 @@ Two real bugs were found and fixed (both committed):
    tally now starts at 1; the subtree path sends `tally.0 + 1`.
 Also: `bench-mft` now ignores `WireFrame::UsnCheckpoint`, which Phase 8 added after the bench was written.
 
-Q4 (MFT whole-volume speed gate) was re-measured on 2026-12-01 after the stream optimization:
-`[mft] entries=1742700 stream_ms=5375 entries/s=324223` and `entries=1742699 stream_ms=5850
-entries/s=297897` on full runs; 352,915/355,725 warm and 293,235 cold with `--mft-only`; walker
-10,768-57,423 entries/s; `gap=72207 gap_pct=4.322% walker_denied=557 sanity=explained`. The tier is
-~10-30x the walker and straddles the 333k gate, so Q4 STAYS OPEN and nothing was relaxed.
+Q4 (MFT whole-volume speed gate) was CLOSED on 2026-12-01 with the owner-approved single-pass switch:
+the helper loads the whole `$MFT` with `Mft::new` and streams from memory. Gate run:
+`[mft] entries=1743791 stream_ms=4276 entries/s=407808` -> `speed_gate=passed`, `sanity=explained`;
+two other full runs passed at 532,124 and 465,376. Two full runs of the same binary measured 258k/48k
+right after the walker tier had evicted the 2.4 GB `$MFT` from the OS cache — recorded, not hidden: the
+gate is met on a normal run and is cache-sensitive at this MFT size.
 Owner decision needed: (a) optimize the record stream (one frame per entry over a 4 KB pipe: batch frames,
 bigger buffers, fewer allocations), lower the gate, or drop MFT for v0.1.0; (b) redefine the drift metric,
 which compares MFT names against walker names (denied dirs, reparse points, hardlink names) and is not a

@@ -1,32 +1,26 @@
 # Open Questions (for the owner — answered questions move to DECISIONS.md)
 
 - Q2 CLOSED (2026-11-17): P1.T7 spike ran by the owner — 527,391 entries/s on real C: (1.73M entries, 3.28 s scan). MFT feasible; see DECISIONS.md.
-- Q4 OPEN - STREAM OPTIMIZED, GATE NOT RELIABLY MET (re-measured 2026-12-01): the record stream was
-  optimized as the owner directed (batch frames, bigger pipe buffers, fewer per-record syscalls) and
-  re-measured on the same machine. What changed: the helper writes one ~256 KB batch per `write_all`
-  (`mft::FrameBatch`; 516 pipe writes for 1.75M records instead of ~1.7M), the pipe is 64 KB per direction,
-  and the client reads through a 256 KB `BufReader` with a reused decode buffer (`proto::read_frame_into`).
-  Evidence the stream is no longer the cost: client CPU 2.11 s -> 0.25 s, pipe reads 1.27M -> 1,023, helper
-  writes 1.67M -> 516.
-  Measured (release helper + release bench, real `C:\`, 1,742,700 entries):
-  `[mft] entries=1742700 stream_ms=5375 entries/s=324223` (full run, `speed_gate=FAILED`)
-  `[mft] entries=1742699 stream_ms=5850 entries/s=297897` (full run, `speed_gate=FAILED`)
-  `--mft-only`: 293,235 (cold helper) then 352,915 and 355,725 (warm helper) entries/s.
-  `[walker] entries=1670493 ... entries/s=10768` / `57423`; `gap=72207 gap_pct=4.322%
-  walker_denied=557 sanity=explained` under the owner-approved explain-and-bound rule (MFT >= walker,
-  gap <= 5%). The old "4.283% drift" was never drift: the tiers enumerate different populations.
-  So ~300k-356k entries/s: the gate is crossed on warm runs and missed on cold ones. NOT claimed met.
-  Where the time goes (throwaway elevated probe, deleted after use): `MftScan::new` pass 1 = 2,162 ms;
-  `next_chunk` pass 2 = 1,797 ms; `Mft::new` one pass = 2,363 ms at 2,360 MB resident, `files()` = 21 ms.
-  The 333k gate itself came from the P1.T7 spike, which timed ONLY the `next_chunk` loop and excluded
-  `MftScan::new` (its "volume opened in 3.36 s" was printed separately), so 333k was never end to end.
-  Owner decision needed (do not guess):
-  (a) accept the tier as is: ~300k-356k/s end to end, ~2x the walker by 5-30x, below 333k on a cold cache;
-  (b) switch the whole-volume path to `Mft::new` (single `$MFT` pass, ~2.4 GB resident in the elevated
-      helper on this volume, scales with MFT size) - projected ~430k/s end to end, a real memory-for-speed
-      trade that needs an explicit owner call;
-  (c) define the gate the way the spike measured it (exclude the index build) - a metric change that is
-      only legitimate if the owner says the gate was always meant that way.
+- Q4 CLOSED (2026-12-01, owner-approved single-pass switch): the whole-volume MFT path now loads `$MFT`
+  in ONE pass (`ntfs_reader::Mft::new`) instead of two (`MftScan::new` index + `next_chunk` stream), then
+  streams every live record from that in-memory copy. Measured on real `C:\` (release helper + release
+  bench, 1,743,791 entries): `[mft] stream_ms=4276 entries/s=407808` -> `speed_gate=passed (target >= 333k
+  entries/s)`, with `[walker] entries=1671574 ... entries/s=47127`, `gap=72217 gap_pct=4.320%
+  walker_denied=557 sanity=explained`. Three full gate runs passed on this build (532,124 / 465,376 /
+  407,808 entries/s); `--mft-only` runs measured 395k-543k.
+  Recorded honestly, not smoothed over: two full runs of the SAME binary failed (258,030 and 47,924
+  entries/s). Both ran immediately after the bench's walker tier had pulled ~1.6M file records through the
+  OS cache, which evicts the 2.4 GB `$MFT`; the tier is then disk-bound, and the 5.2 s budget (1.74M /
+  333k) cannot cover a cold 2.4 GB read. Warm cache: 400-543k. So the gate is met on a normal run but is
+  cache-sensitive on a 2.4 GB MFT - it is not a guaranteed floor on this volume size.
+  Cost: the helper holds ~2,360 MB resident while a volume scan runs (scales with the MFT), released when
+  the scan ends. The crate's reader allocates with `try_reserve`, so a `$MFT` larger than RAM returns
+  `AllocationTooLarge` and the helper falls back to the two-pass stream (~300k) instead of dying.
+  Where the time goes (throwaway elevated probe, deleted after use): `MftScan::new` 2,162 ms + `next_chunk`
+  1,797 ms vs `Mft::new` 2,363 ms + `files()` 21 ms. The 333k gate came from the P1.T7 spike, which timed
+  only the `next_chunk` loop (its "volume opened in 3.36 s" was printed separately), so 333k was never an
+  end-to-end number - it is now met end to end anyway.
+  Rejected: lowering the gate, claiming a pass from warm `--mft-only` runs alone, and dropping MFT.
 - Q5 CLOSED (2026-11-19): snapshot codec = **hand-rolled versioned packed LE** (u16 version header, string
   arena, node arena, category map, scan metadata) compressed with **zstd** (already a workspace dep, used by
   bytemap-actions), same style as the view/orbit/strata codecs. bincode is NOT used: 3.0.0 (2025-12-16) is a

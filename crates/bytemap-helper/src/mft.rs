@@ -3,11 +3,15 @@
 //! Two request shapes (P6.T4d):
 //!
 //! - **Whole volume** (`C:\`): ONE pass over `$MFT`, the fast path. The
-//!   root record is synthesized first, then every live entry is streamed
-//!   as it is read — no index, no second pass. This is the shape the
-//!   speed gate measures (~527k entries/s on the P1.T7 spike machine)
-//!   and the only shape the product uses: the app routes folder scans to
-//!   the walker, which is faster on a subtree anyway.
+//!   `$MFT` is read into memory in a single pass (Q4: ~2.4 GB for a 2.4M
+//!   record volume, released when the scan ends), then every live entry is
+//!   streamed from it — no index, no second read. If that load fails, the
+//!   scan falls back to the two-pass streaming path below, which keeps no
+//!   record data in memory: the crate's reader allocates fallibly, so a
+//!   `$MFT` larger than this machine can hold returns `AllocationTooLarge`
+//!   instead of aborting. This is the shape the speed gate measures and the
+//!   only shape the product uses: the app routes folder scans to the
+//!   walker, which is faster on a subtree anyway.
 //! - **Subtree** (`C:\Users\...`, parity harness): TWO passes, because
 //!   `$MFT` offers no subtree shortcut and the root first has to be
 //!   resolved by name:
@@ -35,7 +39,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 
-use ntfs_reader::{MftScan, NtfsFile, Volume};
+use ntfs_reader::{Mft, MftScan, NtfsFile, Volume};
 
 use crate::proto::{self, Frame, Record};
 
@@ -189,10 +193,9 @@ fn run_volume_scan<S: Read + Write>(
     target: &ScanTarget,
     path: &str,
 ) -> Result<(), String> {
-    let volume =
-        Volume::new(&target.device).map_err(|e| format!("cannot open {}: {e}", target.device))?;
-    let mut scan =
-        MftScan::new(volume).map_err(|e| format!("cannot read {}: {e}", target.device))?;
+    // Pick the record source before writing anything: a failure then still
+    // reaches the client as a bare `Error` frame, with no partial stream.
+    let mut source = open_volume_source(target)?;
 
     // Capture the journal cursor before streaming: everything after it is a
     // change the app can later apply to this snapshot. Best effort — a
@@ -226,36 +229,24 @@ fn run_volume_scan<S: Read + Write>(
     // The synthesized root record was already sent above, so the tally
     // starts at 1: `Done.entries` must equal the number of Record frames
     // on the wire (the bench and any future client check exactly that).
-    let mut records = 1u64;
-    let mut logical_bytes = 0u64;
+    let mut tally: Tally = (1, 0);
     {
         // Batched: one write per ~256 KB instead of two syscalls per record.
         // A whole volume is millions of frames, so the per-frame syscalls
         // were the cost on both sides (Q4); the bytes on the wire are
         // unchanged.
         let mut batch = FrameBatch::new(stream);
-        while let Some(chunk) = scan.next_chunk().map_err(|e| e.to_string())? {
-            for file in chunk.files() {
-                let fields = entry_fields(&file);
-                let file_ref = file.reference();
-                for name in file.names() {
-                    if name.is_dos_alias() {
-                        continue; // 8.3 alias of a sibling Win32 name, not a link
+        match &mut source {
+            VolumeSource::InMemory(mft) => {
+                for file in mft.files() {
+                    emit_file(&mut batch, &file, None, &mut tally)?;
+                }
+            }
+            VolumeSource::Streaming(scan) => {
+                while let Some(chunk) = scan.next_chunk().map_err(|e| e.to_string())? {
+                    for file in chunk.files() {
+                        emit_file(&mut batch, &file, None, &mut tally)?;
                     }
-                    let record = Record {
-                        file_ref,
-                        parent_ref: name.parent_reference(),
-                        logical_size: fields.logical,
-                        allocated_size: 0, // app computes from the cluster size
-                        attributes: fields.attrs,
-                        mtime: fields.mtime,
-                        name: name.to_os_string().to_string_lossy().into_owned(),
-                    };
-                    logical_bytes += fields.logical;
-                    records += 1;
-                    batch
-                        .push(&Frame::Record(record))
-                        .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -265,12 +256,55 @@ fn run_volume_scan<S: Read + Write>(
     proto::write_frame(
         stream,
         &Frame::Done {
-            entries: records,
-            logical_bytes,
+            entries: tally.0,
+            logical_bytes: tally.1,
         },
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Where the volume path's records come from (Q4).
+enum VolumeSource {
+    /// The whole `$MFT` in memory: one read, then iterate. Fast, and the
+    /// memory cost is the MFT's own size (~2.4 GB on a 2.4M-record volume).
+    InMemory(Mft),
+    /// Two passes over `$MFT` (directory index, then record stream). Keeps
+    /// no record data; the fallback when the whole MFT cannot be loaded.
+    Streaming(MftScan),
+}
+
+/// Load the volume's `$MFT` into memory, or fall back to the streaming
+/// two-pass scan when it cannot be loaded.
+///
+/// The in-memory load is one sequential read plus an in-place fixup pass,
+/// which is why the whole-volume path no longer pays for a second `$MFT`
+/// read (Q4). The fallback matters on a machine whose RAM cannot hold the
+/// MFT: the crate's reader uses `try_reserve`, so the load fails with
+/// `AllocationTooLarge` instead of aborting the helper, and the scan still
+/// completes at the older two-pass speed.
+fn open_volume_source(target: &ScanTarget) -> Result<VolumeSource, String> {
+    let volume =
+        Volume::new(&target.device).map_err(|e| format!("cannot open {}: {e}", target.device))?;
+    match Mft::new(volume) {
+        Ok(mft) => {
+            // The app never sees the helper's stderr; this is for a
+            // console run (and for the memory number in the docs).
+            eprintln!(
+                "bytemap-helper: $MFT in memory: {} MB",
+                mft.size_in_memory() / (1024 * 1024)
+            );
+            Ok(VolumeSource::InMemory(mft))
+        }
+        Err(e) => {
+            eprintln!("bytemap-helper: $MFT load failed ({e}); using the two-pass stream");
+            let volume = Volume::new(&target.device)
+                .map_err(|e| format!("cannot open {}: {e}", target.device))?;
+            let scan =
+                MftScan::new(volume).map_err(|e| format!("cannot read {}: {e}", target.device))?;
+            Ok(VolumeSource::Streaming(scan))
+        }
+    }
 }
 
 /// The parity path (P6.T3): resolve a folder root by name, then stream its
@@ -441,42 +475,58 @@ fn stream_records<S: Read + Write>(
     subtree: &HashSet<u64>,
     stream: &mut S,
 ) -> Result<Tally, String> {
-    let mut records = 0u64;
-    let mut logical_bytes = 0u64;
+    let mut tally: Tally = (0, 0);
     {
         let mut batch = FrameBatch::new(stream);
         while let Some(chunk) = scan.next_chunk().map_err(|e| e.to_string())? {
             for file in chunk.files() {
-                let fields = entry_fields(&file);
-                let file_ref = file.reference();
-                for name in file.names() {
-                    if name.is_dos_alias() {
-                        continue; // 8.3 alias of a sibling Win32 name, not a link
-                    }
-                    let parent = name.parent_number();
-                    if !subtree.contains(&parent) {
-                        continue;
-                    }
-                    let record = Record {
-                        file_ref,
-                        parent_ref: name.parent_reference(),
-                        logical_size: fields.logical,
-                        allocated_size: 0, // app computes from the cluster size
-                        attributes: fields.attrs,
-                        mtime: fields.mtime,
-                        name: name.to_os_string().to_string_lossy().into_owned(),
-                    };
-                    logical_bytes += fields.logical;
-                    records += 1;
-                    batch
-                        .push(&Frame::Record(record))
-                        .map_err(|e| e.to_string())?;
-                }
+                emit_file(&mut batch, &file, Some(subtree), &mut tally)?;
             }
         }
         batch.flush().map_err(|e| e.to_string())?;
     }
-    Ok((records, logical_bytes))
+    Ok(tally)
+}
+
+/// Stream one `Record` per name of `file` and update the tally.
+///
+/// `keep` is the subtree membership set: only names whose parent is inside
+/// it are sent (the volume path sends every name, so it passes `None`).
+/// DOS 8.3 aliases are skipped everywhere — they are a sibling's alias, not
+/// a link, and the walker does not see them as entries either.
+fn emit_file<S: Write>(
+    batch: &mut FrameBatch<'_, S>,
+    file: &NtfsFile,
+    keep: Option<&HashSet<u64>>,
+    tally: &mut Tally,
+) -> Result<(), String> {
+    let fields = entry_fields(file);
+    let file_ref = file.reference();
+    for name in file.names() {
+        if name.is_dos_alias() {
+            continue;
+        }
+        if let Some(keep) = keep {
+            if !keep.contains(&name.parent_number()) {
+                continue;
+            }
+        }
+        let record = Record {
+            file_ref,
+            parent_ref: name.parent_reference(),
+            logical_size: fields.logical,
+            allocated_size: 0, // app computes from the cluster size
+            attributes: fields.attrs,
+            mtime: fields.mtime,
+            name: name.to_os_string().to_string_lossy().into_owned(),
+        };
+        tally.1 += fields.logical;
+        tally.0 += 1;
+        batch
+            .push(&Frame::Record(record))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
