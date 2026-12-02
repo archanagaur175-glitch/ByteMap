@@ -34,8 +34,12 @@
     "shortDescription": "Local disk-space analyzer for Windows 11",
     "longDescription": "ByteMap scans a drive or folder, shows where the space goes with orbit and treemap views, and helps you clean up safely. Everything stays on your PC.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "licenseFile": "../packaging/LICENSES.txt",
     "resources": {
-      "../target/release/bytemap-helper.exe": "bytemap-helper.exe"
+      "../target/release/bytemap-helper.exe": "bytemap-helper.exe",
+      "../packaging/README-portable.txt": "README.txt",
+      "../LICENSE-MIT": "LICENSE-MIT.txt",
+      "../LICENSE-APACHE": "LICENSE-APACHE.txt"
     },
     "windows": {
       "webviewInstallMode": {

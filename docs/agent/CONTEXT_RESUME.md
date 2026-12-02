@@ -275,3 +275,15 @@ Documents -> `42,920 files, 3,993 folders` at t+2 s, `3,08,203 / 36,154` at t+9 
 with 45 root items. NEVER re-introduce `JSON.parse` on a Channel payload; the scan events are objects.
 Installer 2,532,214 B `F589F1E2...1938`, portable zip 3,518,424 B `D0A09694...77DB` (rebuilt from
 this tree); the INSTALLED copy is still the 11/28 build and needs a reinstall.
+
+S2 (2026-12-02) - packaging: README + licences now ship with the app. The installer previously
+shipped neither and had no licence page; the repo had no `README.md`. `packaging/LICENSES.txt`
+(13,330 B) holds the dual-licence header + full MIT and Apache-2.0 texts and is wired as
+`bundle.licenseFile`, so the installer shows a `License Agreement` page. `bundle.resources` now maps
+`packaging/README-portable.txt` -> `README.txt`, `LICENSE-MIT` -> `LICENSE-MIT.txt`,
+`LICENSE-APACHE` -> `LICENSE-APACHE.txt`; the uninstaller deletes them (they are non-recursive
+`Delete`s before `RMDir "$INSTDIR"`, so the folder still goes away). Root `README.md` added.
+Verified: silent install -> six files + app launches; silent uninstall -> folder, shortcuts and HKCU
+key gone; reinstall -> six files, S1 frontend present. Installer 2,543,693 B `E502AA82...523F`,
+portable zip 3,518,745 B `9A43CDFE...7DB8`; gate ALL CHECKS PASSED. The S2 build is what is
+installed now.
